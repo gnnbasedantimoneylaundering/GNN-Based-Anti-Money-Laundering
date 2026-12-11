@@ -40,13 +40,38 @@ def load_elliptic_bundle():
 
 
 def fetch_recent_mempool_txs():
-    # Primary & Backup 1: Mempool.space and Blockstream.info
+    # Primary: Blockchain.info (fastest & reliable on Render)
+    try:
+        resp = requests.get(
+            "https://blockchain.info/unconfirmed-transactions?format=json",
+            headers=HEADERS,
+            timeout=6,
+        )
+        if resp.status_code == 200:
+            raw_txs = resp.json().get("txs", [])[:10]
+            normalized = []
+            for tx in raw_txs:
+                total_out = sum(o.get("value", 0) for o in tx.get("out", []))
+                normalized.append(
+                    {
+                        "txid": tx.get("hash", ""),
+                        "fee": tx.get("fee", 0),
+                        "vsize": max(tx.get("size", 200), 1),
+                        "value": total_out,
+                    }
+                )
+            if normalized:
+                return normalized
+    except Exception:
+        pass
+
+    # Fallback: Mempool.space / Blockstream.info
     for url in [
         "https://mempool.space/api/mempool/recent",
         "https://blockstream.info/api/mempool/recent",
     ]:
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
+            resp = requests.get(url, headers=HEADERS, timeout=4)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, list) and len(data) > 0:
@@ -54,59 +79,32 @@ def fetch_recent_mempool_txs():
         except Exception:
             continue
 
-    # Backup 2: Blockchain.info unconfirmed feed
-    resp = requests.get(
-        "https://blockchain.info/unconfirmed-transactions?format=json",
-        headers=HEADERS,
-        timeout=12,
-    )
-    resp.raise_for_status()
-    raw_txs = resp.json().get("txs", [])[:10]
-    normalized = []
-    for tx in raw_txs:
-        total_out = sum(o.get("value", 0) for o in tx.get("out", []))
-        normalized.append(
-            {
-                "txid": tx.get("hash", ""),
-                "fee": tx.get("fee", 0),
-                "vsize": max(tx.get("size", 200), 1),
-                "value": total_out,
-            }
-        )
-    if not normalized:
-        raise RuntimeError("No live transactions returned by Bitcoin APIs.")
-    return normalized
+    raise RuntimeError("Could not fetch live transactions from Bitcoin APIs.")
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def fetch_live_tx_details(txid: str):
     txid = txid.strip()
-    urls = [
-        f"https://mempool.space/api/tx/{txid}",
-        f"https://blockstream.info/api/tx/{txid}",
-    ]
     last_err = None
-    for url in urls:
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            if resp.status_code == 200:
-                return resp.json()
-            last_err = f"HTTP {resp.status_code}"
-        except Exception as exc:
-            last_err = str(exc)
 
-    # Backup 2: Blockchain.info raw transaction endpoint
+    # Primary: Blockchain.info (responds in <1s on Render)
     try:
-        resp = requests.get(f"https://blockchain.info/rawtx/{txid}?format=json", headers=HEADERS, timeout=12)
+        resp = requests.get(
+            f"https://blockchain.info/rawtx/{txid}?format=json",
+            headers=HEADERS,
+            timeout=6,
+        )
         if resp.status_code == 200:
             raw = resp.json()
             vin = []
             for inp in raw.get("inputs", []):
                 prev = inp.get("prev_out") or {}
+                tx_idx = prev.get("tx_index")
                 vin.append(
                     {
-                        "txid": str(prev.get("tx_index", "Upstream")),
+                        "txid": f"TxIndex-{tx_idx}" if tx_idx is not None else "Coinbase",
                         "prevout": {
-                            "scriptpubkey_address": prev.get("addr", "Hidden / Script"),
+                            "scriptpubkey_address": prev.get("addr") or "SegWit / Script Wallet",
                             "value": prev.get("value", 0),
                         },
                     }
@@ -127,6 +125,19 @@ def fetch_live_tx_details(txid: str):
         last_err = f"HTTP {resp.status_code}"
     except Exception as exc:
         last_err = str(exc)
+
+    # Fallback: Mempool.space / Blockstream.info
+    for url in [
+        f"https://mempool.space/api/tx/{txid}",
+        f"https://blockstream.info/api/tx/{txid}",
+    ]:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=4)
+            if resp.status_code == 200:
+                return resp.json()
+            last_err = f"HTTP {resp.status_code}"
+        except Exception as exc:
+            last_err = str(exc)
 
     raise RuntimeError(f"Could not fetch transaction details ({last_err}).")
 
