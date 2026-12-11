@@ -1,13 +1,18 @@
 import os
+import socket
 import datetime
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+import urllib3.util.connection as urllib3_cn
 from sklearn.metrics import precision_score, recall_score, f1_score
 
+# Force IPv4 on cloud containers (prevents [Errno 101] Network is unreachable on Render)
+urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+
 st.set_page_config(
-    page_title="Hybrid GNN-AML & Live Bitcoin Monitor",
+    page_title="GNN-Based Anti-Money Laundering System",
     page_icon="🛡️",
     layout="wide",
 )
@@ -35,9 +40,42 @@ def load_elliptic_bundle():
 
 
 def fetch_recent_mempool_txs():
-    resp = requests.get("https://mempool.space/api/mempool/recent", headers=HEADERS, timeout=10)
+    # Primary & Backup 1: Mempool.space and Blockstream.info
+    for url in [
+        "https://mempool.space/api/mempool/recent",
+        "https://blockstream.info/api/mempool/recent",
+    ]:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list) and len(data) > 0:
+                    return data
+        except Exception:
+            continue
+
+    # Backup 2: Blockchain.info unconfirmed feed
+    resp = requests.get(
+        "https://blockchain.info/unconfirmed-transactions?format=json",
+        headers=HEADERS,
+        timeout=12,
+    )
     resp.raise_for_status()
-    return resp.json()
+    raw_txs = resp.json().get("txs", [])[:10]
+    normalized = []
+    for tx in raw_txs:
+        total_out = sum(o.get("value", 0) for o in tx.get("out", []))
+        normalized.append(
+            {
+                "txid": tx.get("hash", ""),
+                "fee": tx.get("fee", 0),
+                "vsize": max(tx.get("size", 200), 1),
+                "value": total_out,
+            }
+        )
+    if not normalized:
+        raise RuntimeError("No live transactions returned by Bitcoin APIs.")
+    return normalized
 
 
 def fetch_live_tx_details(txid: str):
@@ -55,6 +93,41 @@ def fetch_live_tx_details(txid: str):
             last_err = f"HTTP {resp.status_code}"
         except Exception as exc:
             last_err = str(exc)
+
+    # Backup 2: Blockchain.info raw transaction endpoint
+    try:
+        resp = requests.get(f"https://blockchain.info/rawtx/{txid}?format=json", headers=HEADERS, timeout=12)
+        if resp.status_code == 200:
+            raw = resp.json()
+            vin = []
+            for inp in raw.get("inputs", []):
+                prev = inp.get("prev_out") or {}
+                vin.append(
+                    {
+                        "txid": str(prev.get("tx_index", "Upstream")),
+                        "prevout": {
+                            "scriptpubkey_address": prev.get("addr", "Hidden / Script"),
+                            "value": prev.get("value", 0),
+                        },
+                    }
+                )
+            vout = [{"value": o.get("value", 0)} for o in raw.get("out", [])]
+            block_height = raw.get("block_height")
+            return {
+                "vin": vin,
+                "vout": vout,
+                "fee": raw.get("fee", 0),
+                "weight": max(raw.get("weight", raw.get("size", 200) * 4), 4),
+                "status": {
+                    "confirmed": block_height is not None,
+                    "block_height": block_height,
+                    "block_time": raw.get("time", 0),
+                },
+            }
+        last_err = f"HTTP {resp.status_code}"
+    except Exception as exc:
+        last_err = str(exc)
+
     raise RuntimeError(f"Could not fetch transaction details ({last_err}).")
 
 
@@ -115,7 +188,7 @@ def analyze_live_tx_forensics(tx: dict):
     }
 
 
-st.title("🛡️ Hybrid GNN-Based Anti-Money Laundering (AML) System")
+st.title("🛡️ GNN-Based Anti-Money Laundering (AML) System")
 st.caption("GraphSAGE Benchmark Auditor (Elliptic Dataset) + Real-Time Bitcoin Blockchain Monitor")
 
 if not os.path.exists("aml_bundle.npz"):
@@ -127,14 +200,14 @@ num_nodes = len(graph["tx_ids"])
 num_edges = len(graph["edge_src"])
 
 # Sidebar summary
-st.sidebar.header("Hybrid System Overview")
+st.sidebar.header("System Overview")
 st.sidebar.metric("Elliptic Graph Nodes", f"{num_nodes:,}")
 st.sidebar.metric("Undirected Payment Edges", f"{num_edges:,}")
 st.sidebar.metric("Train Nodes (t ≤ 34)", f"{int(graph['train_mask'].sum()):,}")
 st.sidebar.metric("Test Nodes (t > 34)", f"{int(graph['test_mask'].sum()):,}")
 st.sidebar.info(
-    "**Engine 1:** 2-Layer GraphSAGE (`165 → 64 → 64 → 2`)\n\n"
-    "**Engine 2:** Live Mempool.space Blockchain Forensics"
+    "**Module 1:** 2-Layer GraphSAGE (`165 → 64 → 64 → 2`)\n\n"
+    "**Module 2:** Live Bitcoin Blockchain Forensics"
 )
 
 tab1, tab2, tab3, tab4 = st.tabs(
@@ -142,7 +215,7 @@ tab1, tab2, tab3, tab4 = st.tabs(
         "📊 Elliptic GraphSAGE Auditor",
         "🌐 Live Bitcoin Network",
         "📈 Evaluation & Curves",
-        "🧠 Hybrid Architecture & Viva",
+        "🧠 System Architecture & Viva",
     ]
 )
 
@@ -230,7 +303,7 @@ with tab1:
             st.info("No direct edges recorded for this transaction.")
 
 # ==============================================================================
-# TAB 2: LIVE BITCOIN NETWORK MONITOR (REAL-TIME MEMPOOL.SPACE API)
+# TAB 2: LIVE BITCOIN NETWORK MONITOR (REAL-TIME MEMPOOL API)
 # ==============================================================================
 with tab2:
     st.subheader("Real-Time Bitcoin Blockchain Monitor (Live Mempool Stream)")
@@ -240,10 +313,10 @@ with tab2:
 
     if st.button("🔄 Fetch Latest Live Bitcoin Transactions", type="primary"):
         try:
-            with st.spinner("Connecting to live Bitcoin network (Mempool.space)..."):
+            with st.spinner("Connecting to live Bitcoin network..."):
                 st.session_state.live_recent_txs = fetch_recent_mempool_txs()
         except Exception as e:
-            st.warning(f"Could not reach live Bitcoin API (check internet connection): {e}")
+            st.warning(f"Could not reach live Bitcoin API: {e}")
 
     recent_list = st.session_state.get("live_recent_txs", [])
     default_live_txid = recent_list[0]["txid"] if recent_list else ""
@@ -309,7 +382,6 @@ with tab2:
             for flag in report["flags"]:
                 st.write(f"- {flag}")
 
-            # Show upstream parent transactions (live graph neighbors)
             vin = tx_data.get("vin", [])
             parent_rows = []
             for i, inp in enumerate(vin[:10]):
@@ -361,14 +433,14 @@ with tab3:
             st.image("training_curve.png", use_container_width=True)
 
 # ==============================================================================
-# TAB 4: HYBRID ARCHITECTURE & VIVA NOTES
+# TAB 4: SYSTEM ARCHITECTURE & VIVA NOTES
 # ==============================================================================
 with tab4:
-    st.subheader("How the Hybrid AML Architecture Works")
+    st.subheader("How the GNN-Based AML Architecture Works")
     st.markdown(
         """
-        1. **Engine 1 — Supervised GraphSAGE (Elliptic Benchmark):** Evaluates historical Bitcoin transactions using 165 standardized features and 2-hop neighborhood message passing, validated with ground-truth `Licit` and `Illicit` labels.
-        2. **Engine 2 — Real-Time Blockchain Forensics (Mempool.space API):** Connects directly to the public Bitcoin network to inspect live unconfirmed transactions and wallet topologies (fan-out splitting, fan-in consolidation, and high-value transfers) where pre-computed Elliptic features and ground-truth labels do not yet exist.
+        1. **Module 1 — Supervised GraphSAGE (Elliptic Benchmark):** Evaluates historical Bitcoin transactions using 165 standardized features and 2-hop neighborhood message passing, validated with ground-truth `Licit` and `Illicit` labels.
+        2. **Module 2 — Real-Time Blockchain Forensics (Public Bitcoin APIs):** Connects directly to the public Bitcoin network to inspect live unconfirmed transactions and wallet topologies (fan-out splitting, fan-in consolidation, and high-value transfers) where pre-computed Elliptic features and ground-truth labels do not yet exist.
         3. **Lightweight Deployment Bundle (`aml_bundle.npz`):** Pre-computes GraphSAGE node probabilities and graph edges into a ~4 MB compressed archive so the dashboard runs within 512 MB RAM on cloud platforms like Render.
         """
     )
